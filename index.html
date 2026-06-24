@@ -1,0 +1,1532 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FuelOS — Cycling Nutrition</title>
+  <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --bg: #060B14;
+      --surface: #0D1525;
+      --surface2: #131E30;
+      --surface3: #1A2640;
+      --accent: #00E5A0;
+      --accent-dim: rgba(0,229,160,0.15);
+      --accent-glow: rgba(0,229,160,0.3);
+      --warning: #FFB800;
+      --warning-dim: rgba(255,184,0,0.15);
+      --danger: #FF2D55;
+      --danger-dim: rgba(255,45,85,0.15);
+      --blue: #3B82F6;
+      --purple: #8B5CF6;
+      --text: #F0F4F8;
+      --text-muted: #6B7E99;
+      --text-dim: #3D5470;
+      --border: rgba(255,255,255,0.07);
+      --radius: 14px;
+      --radius-sm: 8px;
+    }
+    html, body { height: 100%; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif; }
+    #root { height: 100%; }
+    ::-webkit-scrollbar { width: 4px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--surface3); border-radius: 4px; }
+    input, button, select { font-family: inherit; }
+    input[type=range] { accent-color: var(--accent); }
+  </style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useCallback, useMemo, useRef } = React;
+const {
+  LineChart, Line, AreaChart, Area, BarChart, Bar,
+  XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
+  ReferenceLine, Cell, RadialBarChart, RadialBar
+} = Recharts;
+
+
+// ─── CONSTANTS & SCIENCE ENGINE ──────────────────────────────────────────────
+
+const ATHLETE = {
+  weight: 73,       // kg
+  bodyFat: 0.12,    // 12%
+  ftp: 420,         // watts
+  name: "Alex",
+};
+ATHLETE.lbm = ATHLETE.weight * (1 - ATHLETE.bodyFat); // 64.24 kg
+
+const RACE_DAYS = [
+  { date: "2026-06-28", label: "Stage 1", type: "Road 200km" },
+  { date: "2026-06-29", label: "Stage 2", type: "Road 200km" },
+  { date: "2026-06-30", label: "Stage 3", type: "TT 32km" },
+];
+
+// Energy Availability = (EI - EEE) / LBM   target: 45 kcal/kg LBM
+// EEE = exercise energy expenditure
+// Carb codes: 0=Rest/Low, 1=Moderate, 2=High, 3=Race
+function calcEEE(tss, ftp) {
+  // Approximate kJ from TSS: kJ ≈ TSS * FTP / 100  (simplified)
+  // 1 kJ ≈ 0.239 kcal, cycling ~24% efficiency so ~kJ ≈ kcal mechanical * 4
+  const kj = (tss / 100) * ftp * 3600 / 1000; // rough
+  return Math.round(kj * 0.239 * 4.2);
+}
+
+function carbCode(tss) {
+  if (tss < 50) return 0;
+  if (tss < 100) return 1;
+  if (tss < 200) return 2;
+  return 3;
+}
+
+const CARB_CODE_INFO = [
+  { code: 0, label: "REST",     color: "#3B82F6", carbMin: 3, carbMax: 5,  desc: "Low carb, prioritise fat adaptation" },
+  { code: 1, label: "MODERATE", color: "#8B5CF6", carbMin: 5, carbMax: 7,  desc: "Moderate carbs around training" },
+  { code: 2, label: "HIGH",     color: "#FFB800", carbMin: 7, carbMax: 9,  desc: "High carb for quality sessions" },
+  { code: 3, label: "RACE",     color: "#FF2D55", carbMin: 9, carbMax: 12, desc: "Maximum carb loading — race fuel" },
+];
+
+function getCarbTarget(tss, lbm, raceMode = false, raceOffset = 0) {
+  const info = CARB_CODE_INFO[carbCode(tss)];
+  let base = ((info.carbMin + info.carbMax) / 2) * lbm;
+  if (raceMode && raceOffset >= -3 && raceOffset <= -1) base += 3 * lbm; // carb load +3g/kg
+  return Math.round(base);
+}
+
+function getProteinTarget(lbm) { return Math.round(1.8 * lbm); }
+function getFatTarget(kcal, carb, protein) { return Math.round((kcal - carb * 4 - protein * 4) / 9); }
+
+function calcEA(intake, eee, lbm) {
+  return Math.round((intake - eee) / lbm);
+}
+
+// ─── FOOD DATABASE ────────────────────────────────────────────────────────────
+
+const FOOD_DB = [
+  // name, cal per 100g, carb, protein, fat, serving(g), servingLabel
+  { id: 1,  name: "Porridge Oats",        cal: 379, carb: 67, pro: 13, fat: 7,  serving: 80,  unit: "80g bowl" },
+  { id: 2,  name: "White Rice (cooked)",  cal: 130, carb: 28, pro: 2.7,fat: 0.3,serving: 200, unit: "200g portion" },
+  { id: 3,  name: "Pasta (cooked)",       cal: 158, carb: 31, pro: 5.5,fat: 0.9,serving: 200, unit: "200g portion" },
+  { id: 4,  name: "Energy Gel",           cal: 100, carb: 25, pro: 0,  fat: 0,  serving: 40,  unit: "1 gel (40g)" },
+  { id: 5,  name: "Banana",               cal: 89,  carb: 23, pro: 1.1,fat: 0.3,serving: 120, unit: "1 medium (120g)" },
+  { id: 6,  name: "Chicken Breast",       cal: 165, carb: 0,  pro: 31, fat: 3.6,serving: 150, unit: "150g breast" },
+  { id: 7,  name: "Eggs (whole)",         cal: 155, carb: 1.1,pro: 13, fat: 11, serving: 120, unit: "2 large eggs" },
+  { id: 8,  name: "Whey Protein Shake",   cal: 120, carb: 5,  pro: 25, fat: 1.5,serving: 35,  unit: "1 scoop (35g)" },
+  { id: 9,  name: "Soreen Malt Loaf",     cal: 299, carb: 62, pro: 5.5,fat: 1.4,serving: 70,  unit: "2 slices (70g)" },
+  { id: 10, name: "Rice Cake (on-bike)",  cal: 85,  carb: 17, pro: 1.5,fat: 1,  serving: 50,  unit: "1 rice cake" },
+  { id: 11, name: "Bidon Sports Drink",   cal: 80,  carb: 20, pro: 0,  fat: 0,  serving: 500, unit: "500ml bidon" },
+  { id: 12, name: "Peanut Butter",        cal: 588, carb: 20, pro: 25, fat: 50, serving: 30,  unit: "2 tbsp (30g)" },
+  { id: 13, name: "Salmon Fillet",        cal: 208, carb: 0,  pro: 20, fat: 13, serving: 150, unit: "150g fillet" },
+  { id: 14, name: "Sweet Potato",         cal: 86,  carb: 20, pro: 1.6,fat: 0.1,serving: 200, unit: "200g baked" },
+  { id: 15, name: "Greek Yoghurt",        cal: 59,  carb: 3.6,pro: 10, fat: 0.4,serving: 200, unit: "200g pot" },
+  { id: 16, name: "Chocolate Milk",       cal: 83,  carb: 12, pro: 3.4,fat: 2,  serving: 500, unit: "500ml recovery" },
+  { id: 17, name: "Medjool Dates",        cal: 277, carb: 75, pro: 1.8,fat: 0.2,serving: 60,  unit: "3 dates (60g)" },
+  { id: 18, name: "Sourdough Bread",      cal: 274, carb: 53, pro: 10, fat: 2,  serving: 80,  unit: "2 thick slices" },
+  { id: 19, name: "Tinned Tuna",          cal: 116, carb: 0,  pro: 26, fat: 1,  serving: 120, unit: "1 tin (120g)" },
+  { id: 20, name: "Avocado",              cal: 160, carb: 9,  pro: 2,  fat: 15, serving: 100, unit: "½ avocado" },
+  { id: 21, name: "Espresso + Milk",      cal: 50,  carb: 5,  pro: 3,  fat: 1,  serving: 200, unit: "flat white" },
+  { id: 22, name: "Beetroot Juice",       cal: 29,  carb: 6,  pro: 1.2,fat: 0.1,serving: 250, unit: "250ml shot" },
+  { id: 23, name: "Granola Bar",          cal: 450, carb: 65, pro: 8,  fat: 18, serving: 60,  unit: "1 bar (60g)" },
+  { id: 24, name: "Orange Juice",         cal: 45,  carb: 10, pro: 0.7,fat: 0.2,serving: 250, unit: "250ml glass" },
+  { id: 25, name: "Mozzarella",           cal: 280, carb: 3.1,pro: 17, fat: 22, serving: 80,  unit: "80g serving" },
+];
+
+function macroFromServing(food, qty = 1) {
+  const mult = (food.serving * qty) / 100;
+  return {
+    cal:  Math.round(food.cal * mult),
+    carb: Math.round(food.carb * mult * 10) / 10,
+    pro:  Math.round(food.pro  * mult * 10) / 10,
+    fat:  Math.round(food.fat  * mult * 10) / 10,
+  };
+}
+
+// ─── LOCAL STORAGE HELPERS ───────────────────────────────────────────────────
+
+function useLocalState(key, init) {
+  const [val, setVal] = useState(() => {
+    try { const s = localStorage.getItem(key); return s ? JSON.parse(s) : init; }
+    catch { return init; }
+  });
+  const set = useCallback(v => {
+    setVal(v);
+    try { localStorage.setItem(key, JSON.stringify(v)); } catch {}
+  }, [key]);
+  return [val, set];
+}
+
+// ─── TODAY SESSION DATA (demo) ────────────────────────────────────────────────
+
+const DEMO_SESSIONS = [
+  { id: 1, date: "2026-06-24", name: "Morning Threshold", tss: 120, duration: 90,  type: "Cycling" },
+  { id: 2, date: "2026-06-25", name: "Recovery Spin",     tss: 35,  duration: 45,  type: "Cycling" },
+  { id: 3, date: "2026-06-26", name: "Day Off",           tss: 0,   duration: 0,   type: "Rest" },
+  { id: 4, date: "2026-06-27", name: "Race Prep Activation", tss: 55, duration: 60, type: "Cycling" },
+  { id: 5, date: "2026-06-28", name: "Stage 1 — Road 200km", tss: 310, duration: 360, type: "Race" },
+  { id: 6, date: "2026-06-29", name: "Stage 2 — Road 200km", tss: 295, duration: 350, type: "Race" },
+  { id: 7, date: "2026-06-30", name: "Stage 3 — TT 32km",    tss: 85,  duration: 55, type: "Race" },
+];
+
+
+
+// ─── SHARED UI COMPONENTS ─────────────────────────────────────────────────────
+
+const Card = ({ children, style, className }) => (
+  <div style={{
+    background: 'var(--surface)', border: '1px solid var(--border)',
+    borderRadius: 'var(--radius)', padding: '16px', ...style
+  }} className={className}>{children}</div>
+);
+
+const Badge = ({ children, color = 'var(--accent)' }) => (
+  <span style={{
+    background: color + '22', color, border: `1px solid ${color}44`,
+    borderRadius: '20px', padding: '2px 10px', fontSize: '11px',
+    fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase'
+  }}>{children}</span>
+);
+
+const Pill = ({ label, value, color = 'var(--accent)', unit = '' }) => (
+  <div style={{
+    background: 'var(--surface2)', border: '1px solid var(--border)',
+    borderRadius: '10px', padding: '10px 14px', textAlign: 'center', flex: 1
+  }}>
+    <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: 4, textTransform: 'uppercase', letterSpacing: '0.06em' }}>{label}</div>
+    <div style={{ fontSize: '20px', fontWeight: 800, color }}>{value}<span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 400, marginLeft: 2 }}>{unit}</span></div>
+  </div>
+);
+
+const SectionTitle = ({ children, sub }) => (
+  <div style={{ marginBottom: 14 }}>
+    <div style={{ fontSize: '16px', fontWeight: 700, color: 'var(--text)' }}>{children}</div>
+    {sub && <div style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: 2 }}>{sub}</div>}
+  </div>
+);
+
+const Divider = () => <div style={{ height: 1, background: 'var(--border)', margin: '16px 0' }} />;
+
+const ProgressBar = ({ value, max, color = 'var(--accent)', height = 8 }) => {
+  const pct = Math.min(100, Math.round((value / max) * 100));
+  return (
+    <div style={{ background: 'var(--surface3)', borderRadius: 99, height, overflow: 'hidden' }}>
+      <div style={{
+        width: `${pct}%`, height: '100%', borderRadius: 99,
+        background: pct >= 100 ? 'var(--danger)' : color,
+        transition: 'width 0.5s ease'
+      }} />
+    </div>
+  );
+};
+
+const Btn = ({ children, onClick, variant = 'primary', style, disabled }) => {
+  const styles = {
+    primary: { background: 'var(--accent)', color: '#060B14', border: 'none' },
+    outline: { background: 'transparent', color: 'var(--accent)', border: '1px solid var(--accent)' },
+    ghost:   { background: 'var(--surface2)', color: 'var(--text)', border: '1px solid var(--border)' },
+    danger:  { background: 'var(--danger-dim)', color: 'var(--danger)', border: '1px solid var(--danger)44' },
+    warning: { background: 'var(--warning-dim)', color: 'var(--warning)', border: '1px solid var(--warning)44' },
+  };
+  return (
+    <button onClick={onClick} disabled={disabled} style={{
+      ...styles[variant], borderRadius: 10, padding: '10px 18px',
+      fontWeight: 700, fontSize: '13px', cursor: disabled ? 'not-allowed' : 'pointer',
+      opacity: disabled ? 0.5 : 1, transition: 'opacity 0.2s, transform 0.1s', ...style
+    }}
+    onMouseDown={e => { if(!disabled) e.currentTarget.style.transform='scale(0.97)'; }}
+    onMouseUp={e => { e.currentTarget.style.transform='scale(1)'; }}
+    >{children}</button>
+  );
+};
+
+const Input = ({ value, onChange, placeholder, type = 'text', style }) => (
+  <input type={type} value={value} onChange={onChange} placeholder={placeholder}
+    style={{
+      background: 'var(--surface2)', border: '1px solid var(--border)',
+      borderRadius: 10, padding: '10px 14px', color: 'var(--text)',
+      fontSize: '14px', outline: 'none', width: '100%', ...style
+    }}
+    onFocus={e => e.target.style.borderColor = 'var(--accent)'}
+    onBlur={e => e.target.style.borderColor = 'var(--border)'}
+  />
+);
+
+const Toggle = ({ value, onChange, label }) => (
+  <div style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer' }} onClick={() => onChange(!value)}>
+    <div style={{
+      width: 46, height: 26, borderRadius: 99,
+      background: value ? 'var(--accent)' : 'var(--surface3)',
+      position: 'relative', transition: 'background 0.25s',
+      border: '1px solid var(--border)'
+    }}>
+      <div style={{
+        width: 20, height: 20, borderRadius: '50%', background: '#fff',
+        position: 'absolute', top: 2,
+        left: value ? 22 : 2, transition: 'left 0.25s',
+        boxShadow: '0 1px 4px rgba(0,0,0,0.4)'
+      }} />
+    </div>
+    {label && <span style={{ fontSize: '14px', color: 'var(--text)' }}>{label}</span>}
+  </div>
+);
+
+// Custom tooltip for recharts
+const ChartTooltip = ({ active, payload, label, unit = '' }) => {
+  if (!active || !payload?.length) return null;
+  return (
+    <div style={{ background: 'var(--surface2)', border: '1px solid var(--border)', borderRadius: 10, padding: '8px 14px' }}>
+      <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 4 }}>{label}</div>
+      {payload.map((p, i) => (
+        <div key={i} style={{ fontSize: 13, fontWeight: 700, color: p.color || 'var(--accent)' }}>
+          {p.name && <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>{p.name}: </span>}
+          {typeof p.value === 'number' ? p.value.toFixed(p.value < 10 ? 1 : 0) : p.value}{unit}
+        </div>
+      ))}
+    </div>
+  );
+};
+
+// Radial progress ring using SVG
+const RingProgress = ({ value, max, size = 100, stroke = 10, color = 'var(--accent)', label, sublabel }) => {
+  const pct = Math.min(1, value / max);
+  const r = (size - stroke) / 2;
+  const circ = 2 * Math.PI * r;
+  const dash = circ * pct;
+  const over = value > max;
+  return (
+    <div style={{ position: 'relative', width: size, height: size, flexShrink: 0 }}>
+      <svg width={size} height={size} style={{ transform: 'rotate(-90deg)' }}>
+        <circle cx={size/2} cy={size/2} r={r} fill="none" stroke="var(--surface3)" strokeWidth={stroke} />
+        <circle cx={size/2} cy={size/2} r={r} fill="none"
+          stroke={over ? 'var(--danger)' : color} strokeWidth={stroke}
+          strokeDasharray={`${dash} ${circ}`} strokeLinecap="round"
+          style={{ transition: 'stroke-dasharray 0.5s ease' }}
+        />
+      </svg>
+      <div style={{
+        position: 'absolute', inset: 0, display: 'flex',
+        flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 1
+      }}>
+        {label && <div style={{ fontSize: size > 90 ? 18 : 13, fontWeight: 800, color: over ? 'var(--danger)' : color, lineHeight: 1 }}>{label}</div>}
+        {sublabel && <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{sublabel}</div>}
+      </div>
+    </div>
+  );
+};
+
+
+
+// ─── TAB: TODAY ───────────────────────────────────────────────────────────────
+
+function TodayTab({ logs, raceMode }) {
+  const today = new Date().toISOString().slice(0, 10);
+  const session = DEMO_SESSIONS.find(s => s.date === today) || DEMO_SESSIONS[0];
+  const tss = session.tss;
+  const code = carbCode(tss);
+  const info = CARB_CODE_INFO[code];
+  const eee = calcEEE(tss, ATHLETE.ftp);
+
+  // Check race proximity
+  const raceDate = new Date(RACE_DAYS[0].date);
+  const now = new Date();
+  const daysToRace = Math.ceil((raceDate - now) / 86400000);
+
+  const carbTarget = getCarbTarget(tss, ATHLETE.lbm, raceMode, daysToRace - 1);
+  const proTarget  = getProteinTarget(ATHLETE.lbm);
+  const kcalTarget = Math.round(45 * ATHLETE.lbm + eee); // EA target = 45 kcal/kg LBM
+  const fatTarget  = getFatTarget(kcalTarget, carbTarget, proTarget);
+
+  // Sum today's logs
+  const todayLogs = logs.filter(l => l.date === today);
+  const consumed = todayLogs.reduce((a, l) => ({
+    cal:  a.cal  + l.cal,
+    carb: a.carb + l.carb,
+    pro:  a.pro  + l.pro,
+    fat:  a.fat  + l.fat,
+  }), { cal: 0, carb: 0, pro: 0, fat: 0 });
+
+  const ea = calcEA(consumed.cal, eee, ATHLETE.lbm);
+  const eaColor = ea < 30 ? 'var(--danger)' : ea < 40 ? 'var(--warning)' : 'var(--accent)';
+
+  // Hourly energy curve (demo)
+  const hourData = Array.from({length: 24}, (_, h) => {
+    const training = h >= 7 && h <= 10 ? eee / 3 : 0;
+    const bmr = Math.round(ATHLETE.weight * 24 / 24);
+    const eaten = todayLogs
+      .filter(l => l.hour === h)
+      .reduce((a, l) => a + l.cal, 0);
+    return { hour: `${h}:00`, energy: eaten - training - bmr, training };
+  });
+
+  const weekData = DEMO_SESSIONS.slice(0, 7).map(s => {
+    const c = carbCode(s.tss);
+    return { date: s.date.slice(5), tss: s.tss, carb: getCarbTarget(s.tss, ATHLETE.lbm), code: c };
+  });
+
+  return (
+    <div style={{ padding: '0 0 90px' }}>
+      {/* Header */}
+      <div style={{
+        background: 'linear-gradient(180deg, var(--surface) 0%, var(--bg) 100%)',
+        padding: '20px 16px 16px', borderBottom: '1px solid var(--border)'
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+          <div>
+            <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+              {new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })}
+            </div>
+            <div style={{ fontSize: 22, fontWeight: 800, marginTop: 2 }}>
+              {session.name}
+            </div>
+          </div>
+          <div style={{
+            background: info.color + '22', border: `1px solid ${info.color}66`,
+            borderRadius: 12, padding: '6px 14px', textAlign: 'center'
+          }}>
+            <div style={{ fontSize: 10, color: info.color, fontWeight: 700, letterSpacing: '0.1em' }}>CARB CODE</div>
+            <div style={{ fontSize: 20, fontWeight: 900, color: info.color }}>{info.code}</div>
+            <div style={{ fontSize: 10, color: info.color, fontWeight: 600 }}>{info.label}</div>
+          </div>
+        </div>
+        <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 6 }}>{info.desc}</div>
+      </div>
+
+      <div style={{ padding: '16px' }}>
+
+        {/* Energy Availability Status */}
+        <Card style={{ marginBottom: 14, background: `linear-gradient(135deg, var(--surface) 0%, ${eaColor}11 100%)`,
+          border: `1px solid ${eaColor}33` }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+            <RingProgress value={consumed.cal} max={kcalTarget} size={90} stroke={9}
+              color={eaColor} label={`${ea}`} sublabel="kcal/kg" />
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: 2 }}>Energy Availability</div>
+              <div style={{ fontSize: 22, fontWeight: 900, color: eaColor }}>{ea} <span style={{ fontSize: 13, fontWeight: 400 }}>kcal/kg LBM</span></div>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+                Target: 45 kcal/kg LBM &bull; {consumed.cal} / {kcalTarget} kcal eaten
+              </div>
+              {ea < 30 && (
+                <div style={{ marginTop: 6, fontSize: 11, color: 'var(--danger)',
+                  background: 'var(--danger-dim)', borderRadius: 8, padding: '4px 10px' }}>
+                  ⚠ RED-S risk — increase energy intake immediately
+                </div>
+              )}
+              {ea >= 30 && ea < 40 && (
+                <div style={{ marginTop: 6, fontSize: 11, color: 'var(--warning)',
+                  background: 'var(--warning-dim)', borderRadius: 8, padding: '4px 10px' }}>
+                  ⚡ Sub-optimal EA — fuel a bit more
+                </div>
+              )}
+              {ea >= 40 && (
+                <div style={{ marginTop: 6, fontSize: 11, color: 'var(--accent)',
+                  background: 'var(--accent-dim)', borderRadius: 8, padding: '4px 10px' }}>
+                  ✓ Optimal fuelling zone
+                </div>
+              )}
+            </div>
+          </div>
+        </Card>
+
+        {/* Macro Targets */}
+        <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
+          <Pill label="Carbs" value={consumed.carb} unit={`/ ${carbTarget}g`} color="#FFB800" />
+          <Pill label="Protein" value={consumed.pro} unit={`/ ${proTarget}g`} color="var(--accent)" />
+          <Pill label="Fat" value={consumed.fat} unit={`/ ${fatTarget}g`} color="var(--blue)" />
+        </div>
+
+        {/* Macro Progress Bars */}
+        <Card style={{ marginBottom: 14 }}>
+          {[
+            { label: 'Carbohydrate', val: consumed.carb, max: carbTarget, color: '#FFB800' },
+            { label: 'Protein',      val: consumed.pro,  max: proTarget,  color: 'var(--accent)' },
+            { label: 'Fat',          val: consumed.fat,  max: fatTarget,  color: 'var(--blue)' },
+          ].map(m => (
+            <div key={m.label} style={{ marginBottom: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 5 }}>
+                <span style={{ fontSize: 13, color: 'var(--text)' }}>{m.label}</span>
+                <span style={{ fontSize: 13, fontWeight: 700, color: m.color }}>{m.val}g <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>/ {m.max}g</span></span>
+              </div>
+              <ProgressBar value={m.val} max={m.max} color={m.color} height={7} />
+            </div>
+          ))}
+        </Card>
+
+        {/* Session Stats */}
+        <Card style={{ marginBottom: 14 }}>
+          <SectionTitle>Today's Session</SectionTitle>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <Pill label="TSS" value={tss} color={info.color} />
+            <Pill label="Duration" value={session.duration} unit="min" color="var(--blue)" />
+            <Pill label="Est. Burn" value={eee} unit="kcal" color="var(--purple)" />
+          </div>
+        </Card>
+
+        {/* Week carb planner */}
+        <Card style={{ marginBottom: 14 }}>
+          <SectionTitle sub="Carbohydrate targets by training load">7-Day Carb Plan</SectionTitle>
+          <ResponsiveContainer width="100%" height={130}>
+            <BarChart data={weekData} barSize={28} margin={{ top: 5, right: 0, left: -20, bottom: 0 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="var(--surface3)" vertical={false} />
+              <XAxis dataKey="date" tick={{ fill: 'var(--text-muted)', fontSize: 10 }} axisLine={false} tickLine={false} />
+              <YAxis tick={{ fill: 'var(--text-muted)', fontSize: 10 }} axisLine={false} tickLine={false} />
+              <Tooltip content={<ChartTooltip unit="g" />} />
+              <Bar dataKey="carb" radius={[6,6,0,0]} name="Carbs (g)">
+                {weekData.map((d, i) => (
+                  <Cell key={i} fill={CARB_CODE_INFO[d.code].color} fillOpacity={0.85} />
+                ))}
+              </Bar>
+            </BarChart>
+          </ResponsiveContainer>
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 8 }}>
+            {CARB_CODE_INFO.map(c => (
+              <div key={c.code} style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11 }}>
+                <div style={{ width: 8, height: 8, borderRadius: 2, background: c.color }} />
+                <span style={{ color: 'var(--text-muted)' }}>Code {c.code}: {c.label}</span>
+              </div>
+            ))}
+          </div>
+        </Card>
+
+        {/* On-bike fuelling guide */}
+        {tss > 60 && (
+          <Card style={{ border: '1px solid var(--accent)33' }}>
+            <SectionTitle sub="During-ride targets">On-Bike Fuelling</SectionTitle>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              {[
+                { label: 'Carbs/hr', val: tss > 150 ? '90g' : tss > 100 ? '70g' : '50g', color: '#FFB800' },
+                { label: 'Fluid/hr', val: '500–750ml', color: 'var(--blue)' },
+                { label: 'Sodium/hr', val: '500–800mg', color: 'var(--accent)' },
+                { label: 'Caffeine', val: tss > 150 ? '3–6mg/kg' : 'Optional', color: 'var(--purple)' },
+              ].map(item => (
+                <div key={item.label} style={{
+                  background: 'var(--surface2)', borderRadius: 10, padding: '10px 12px'
+                }}>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 3 }}>{item.label}</div>
+                  <div style={{ fontSize: 16, fontWeight: 800, color: item.color }}>{item.val}</div>
+                </div>
+              ))}
+            </div>
+          </Card>
+        )}
+
+      </div>
+    </div>
+  );
+}
+
+
+
+// ─── TAB: FOOD LOG ────────────────────────────────────────────────────────────
+
+function LogTab({ logs, setLogs }) {
+  const today = new Date().toISOString().slice(0, 10);
+  const [search, setSearch] = useState('');
+  const [qty, setQty] = useState({});
+  const [addedFlash, setAddedFlash] = useState(null);
+
+  const todayLogs = logs.filter(l => l.date === today);
+  const totals = todayLogs.reduce((a, l) => ({
+    cal:  a.cal  + l.cal,
+    carb: a.carb + l.carb,
+    pro:  a.pro  + l.pro,
+    fat:  a.fat  + l.fat,
+  }), { cal: 0, carb: 0, pro: 0, fat: 0 });
+
+  const session = DEMO_SESSIONS.find(s => s.date === today) || DEMO_SESSIONS[0];
+  const eee = calcEEE(session.tss, ATHLETE.ftp);
+  const carbTarget = getCarbTarget(session.tss, ATHLETE.lbm);
+  const proTarget  = getProteinTarget(ATHLETE.lbm);
+  const kcalTarget = Math.round(45 * ATHLETE.lbm + eee);
+  const fatTarget  = getFatTarget(kcalTarget, carbTarget, proTarget);
+
+  const filtered = search.length > 1
+    ? FOOD_DB.filter(f => f.name.toLowerCase().includes(search.toLowerCase()))
+    : FOOD_DB;
+
+  function addFood(food, q = 1) {
+    const macros = macroFromServing(food, q);
+    const hour = new Date().getHours();
+    setLogs(prev => [...prev, {
+      id: Date.now(), date: today, hour, foodId: food.id,
+      name: food.name, unit: food.unit, qty: q, ...macros
+    }]);
+    setAddedFlash(food.id);
+    setTimeout(() => setAddedFlash(null), 800);
+  }
+
+  function removeLog(id) {
+    setLogs(prev => prev.filter(l => l.id !== id));
+  }
+
+  // Quick-add on-bike foods
+  const QUICK_ADDS = [
+    { label: '⚡ Gel',       food: FOOD_DB.find(f => f.id === 4) },
+    { label: '🚰 Bidon',    food: FOOD_DB.find(f => f.id === 11) },
+    { label: '🍚 Rice Cake', food: FOOD_DB.find(f => f.id === 10) },
+    { label: '🍌 Banana',   food: FOOD_DB.find(f => f.id === 5) },
+    { label: '📅 Dates',    food: FOOD_DB.find(f => f.id === 17) },
+  ];
+
+  const macroTargets = [
+    { label: 'Calories', val: totals.cal, max: kcalTarget, color: 'var(--purple)', unit: 'kcal' },
+    { label: 'Carbs',    val: totals.carb, max: carbTarget, color: '#FFB800', unit: 'g' },
+    { label: 'Protein',  val: totals.pro,  max: proTarget,  color: 'var(--accent)', unit: 'g' },
+    { label: 'Fat',      val: totals.fat,  max: fatTarget,  color: 'var(--blue)', unit: 'g' },
+  ];
+
+  return (
+    <div style={{ padding: '0 0 90px' }}>
+      {/* Daily totals header with ring */}
+      <div style={{ background: 'var(--surface)', borderBottom: '1px solid var(--border)', padding: '16px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 14 }}>
+          <RingProgress value={totals.cal} max={kcalTarget} size={80} stroke={8}
+            color="var(--purple)" label={totals.cal} sublabel={`/ ${kcalTarget}`} />
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: 16, fontWeight: 800 }}>Today's Intake</div>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+              {kcalTarget - totals.cal > 0
+                ? `${kcalTarget - totals.cal} kcal remaining`
+                : `${totals.cal - kcalTarget} kcal over target`}
+            </div>
+            <div style={{ display: 'flex', gap: 12, marginTop: 8 }}>
+              {[
+                { label: 'C', val: totals.carb, max: carbTarget, color: '#FFB800' },
+                { label: 'P', val: totals.pro,  max: proTarget,  color: 'var(--accent)' },
+                { label: 'F', val: totals.fat,  max: fatTarget,  color: 'var(--blue)' },
+              ].map(m => (
+                <div key={m.label} style={{ textAlign: 'center' }}>
+                  <RingProgress value={m.val} max={m.max} size={44} stroke={5}
+                    color={m.color} label={m.val} />
+                  <div style={{ fontSize: 9, color: 'var(--text-muted)', marginTop: 2 }}>{m.label} / {m.max}g</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Quick-add bar */}
+        <div>
+          <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 8, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.06em' }}>Quick Add</div>
+          <div style={{ display: 'flex', gap: 7, overflowX: 'auto', paddingBottom: 4 }}>
+            {QUICK_ADDS.map(q => (
+              <button key={q.label} onClick={() => addFood(q.food)}
+                style={{
+                  background: addedFlash === q.food.id ? 'var(--accent)' : 'var(--surface2)',
+                  border: '1px solid var(--border)', borderRadius: 10,
+                  padding: '7px 12px', color: addedFlash === q.food.id ? '#060B14' : 'var(--text)',
+                  fontSize: '12px', fontWeight: 600, cursor: 'pointer',
+                  whiteSpace: 'nowrap', transition: 'background 0.2s, color 0.2s'
+                }}>
+                {q.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div style={{ padding: '16px' }}>
+
+        {/* Search */}
+        <div style={{ position: 'relative', marginBottom: 14 }}>
+          <span style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)', pointerEvents: 'none' }}>🔍</span>
+          <Input value={search} onChange={e => setSearch(e.target.value)}
+            placeholder="Search foods..." style={{ paddingLeft: 36 }} />
+        </div>
+
+        {/* Food list */}
+        <div style={{ marginBottom: 20 }}>
+          {filtered.slice(0, search ? filtered.length : 8).map(food => {
+            const serving = macroFromServing(food);
+            return (
+              <div key={food.id} style={{
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                padding: '11px 14px', marginBottom: 6,
+                background: addedFlash === food.id ? 'var(--accent-dim)' : 'var(--surface)',
+                border: `1px solid ${addedFlash === food.id ? 'var(--accent)' : 'var(--border)'}`,
+                borderRadius: 12, transition: 'background 0.2s, border-color 0.2s'
+              }}>
+                <div style={{ flex: 1 }}>
+                  <div style={{ fontSize: 14, fontWeight: 600 }}>{food.name}</div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                    {food.unit} &bull; {serving.cal} kcal &bull; C: {serving.carb}g P: {serving.pro}g F: {serving.fat}g
+                  </div>
+                </div>
+                <button onClick={() => addFood(food)} style={{
+                  background: 'var(--accent)', border: 'none', borderRadius: 8,
+                  width: 30, height: 30, fontSize: 18, color: '#060B14',
+                  cursor: 'pointer', display: 'flex', alignItems: 'center',
+                  justifyContent: 'center', fontWeight: 900, flexShrink: 0
+                }}>+</button>
+              </div>
+            );
+          })}
+          {search && filtered.length === 0 && (
+            <div style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '30px 0', fontSize: 14 }}>
+              No foods found for "{search}"
+            </div>
+          )}
+        </div>
+
+        {/* Today's log */}
+        {todayLogs.length > 0 && (
+          <div>
+            <SectionTitle>Logged Today</SectionTitle>
+            {todayLogs.map(log => (
+              <div key={log.id} style={{
+                display: 'flex', alignItems: 'center', gap: 10,
+                padding: '10px 14px', marginBottom: 6,
+                background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 12
+              }}>
+                <div style={{ flex: 1 }}>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>{log.name}</div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 1 }}>
+                    {log.unit} &bull; {log.cal} kcal &bull; C: {log.carb}g P: {log.pro}g F: {log.fat}g
+                  </div>
+                </div>
+                <button onClick={() => removeLog(log.id)} style={{
+                  background: 'none', border: 'none', color: 'var(--text-dim)',
+                  fontSize: 18, cursor: 'pointer', padding: '0 4px', lineHeight: 1
+                }}>×</button>
+              </div>
+            ))}
+
+            {/* Totals row */}
+            <div style={{
+              padding: '12px 14px', background: 'var(--surface2)',
+              border: '1px solid var(--border)', borderRadius: 12, marginTop: 4
+            }}>
+              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 4, fontWeight: 700 }}>TOTAL</div>
+              <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 14, fontWeight: 800, color: 'var(--purple)' }}>{totals.cal} kcal</span>
+                <span style={{ fontSize: 14, fontWeight: 700, color: '#FFB800' }}>C: {totals.carb}g</span>
+                <span style={{ fontSize: 14, fontWeight: 700, color: 'var(--accent)' }}>P: {totals.pro}g</span>
+                <span style={{ fontSize: 14, fontWeight: 700, color: 'var(--blue)' }}>F: {totals.fat}g</span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {todayLogs.length === 0 && (
+          <div style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '30px 0' }}>
+            <div style={{ fontSize: 32, marginBottom: 8 }}>🍽️</div>
+            <div style={{ fontSize: 14 }}>No meals logged yet today</div>
+            <div style={{ fontSize: 12, marginTop: 4 }}>Search above or tap Quick Add</div>
+          </div>
+        )}
+
+      </div>
+    </div>
+  );
+}
+
+
+
+// ─── TAB: RACE WEEK ──────────────────────────────────────────────────────────
+
+function RaceTab({ raceMode, setRaceMode }) {
+  const today = new Date();
+  const raceStart = new Date('2026-06-28');
+  const daysToRace = Math.ceil((raceStart - today) / 86400000);
+  const isRaceWeek = daysToRace <= 7 && daysToRace >= -2;
+  const isRaceDay = daysToRace <= 0 && daysToRace >= -2;
+
+  // Caffeine: 10-day reset before race = June 18
+  const caffeineResetDate = new Date('2026-06-18');
+  const caffeineResetDone = today >= caffeineResetDate;
+  const daysSinceCutoff = Math.floor((today - caffeineResetDate) / 86400000);
+
+  // Beetroot: 6 days pre-race = June 22–27
+  const beetrootStart = new Date('2026-06-22');
+  const beetrootActive = today >= beetrootStart && daysToRace > -3;
+  const beetrootDay = Math.max(0, Math.floor((today - beetrootStart) / 86400000) + 1);
+
+  // Sodium loading: race eve = June 27
+  const sodiumEve = new Date('2026-06-27');
+  const sodiumActive = today.toISOString().slice(0,10) === '2026-06-27';
+
+  const raceSchedule = [
+    { day: 'June 24', label: 'Today', offset: 0, note: 'Threshold session. Standard carb coding.' },
+    { day: 'June 25', label: 'D-3',   offset: -3, note: 'Start carb loading: +3g/kg. 2× pasta meals.' },
+    { day: 'June 26', label: 'D-2',   offset: -2, note: 'Carb load continues. Reduce fibre. No cruciferous veg.' },
+    { day: 'June 27', label: 'D-1 (Race Eve)', offset: -1, note: 'Sodium loading. Early pasta dinner. 8+ hrs sleep.' },
+    { day: 'June 28', label: 'Race Day 1', offset: 0, note: 'Stage 1 — 200km road. Race fuel protocol.' },
+    { day: 'June 29', label: 'Race Day 2', offset: 0, note: 'Stage 2 — 200km road. Recovery nutrition overnight.' },
+    { day: 'June 30', label: 'Race Day 3', offset: 0, note: 'Stage 3 — 32km TT. Peak caffeine dose 60min pre-start.' },
+  ];
+
+  // Carb targets for race week
+  const baseCarbPerKg = 8;
+  const loadCarbPerKg = baseCarbPerKg + 3; // +3g/kg on D-3 and D-2
+  const raceCarbs = Math.round(loadCarbPerKg * ATHLETE.lbm);
+  const baseCarbs = Math.round(baseCarbPerKg * ATHLETE.lbm);
+
+  const protocols = [
+    {
+      icon: '🍝',
+      title: 'Carb Loading',
+      status: isRaceWeek ? (daysToRace <= 3 ? 'ACTIVE' : 'UPCOMING') : 'UPCOMING',
+      color: daysToRace <= 3 && daysToRace > 0 ? 'var(--accent)' : 'var(--text-muted)',
+      detail: `D-3 & D-2: ${raceCarbs}g carbs/day (${loadCarbPerKg}g/kg LBM)\nD-1: ${baseCarbs}g + sodium loading\nRace day: 60–90g/hr on bike`,
+      badge: daysToRace <= 3 && daysToRace > 0 ? 'ACTIVE' : null,
+    },
+    {
+      icon: '☕',
+      title: 'Caffeine Tolerance Reset',
+      status: caffeineResetDone ? 'IN PROGRESS' : 'UPCOMING',
+      color: caffeineResetDone ? 'var(--warning)' : 'var(--text-muted)',
+      detail: `Cut off from: 18 Jun (10 days pre-race)\nStatus: ${caffeineResetDone ? `Day ${daysSinceCutoff} of reset — tolerance dropping` : 'Not started yet'}\nRace day dose: 3–6mg/kg = ${Math.round(3*ATHLETE.weight)}–${Math.round(6*ATHLETE.weight)}mg caffeine`,
+      badge: caffeineResetDone ? 'CUTTING' : null,
+    },
+    {
+      icon: '🟣',
+      title: 'Beetroot / Nitrate Loading',
+      status: beetrootActive ? 'ACTIVE' : 'UPCOMING',
+      color: beetrootActive ? 'var(--purple)' : 'var(--text-muted)',
+      detail: `6 days pre-race (Jun 22–27): 500mg nitrate/day\n1× 250ml beetroot shot = ~400–500mg nitrate\nDay ${beetrootDay} of 6${beetrootActive ? ' — loading in progress ✓' : ''}`,
+      badge: beetrootActive ? `DAY ${beetrootDay}/6` : null,
+    },
+    {
+      icon: '🧂',
+      title: 'Sodium Loading',
+      status: sodiumActive ? 'ACTIVE' : 'UPCOMING',
+      color: sodiumActive ? 'var(--warning)' : 'var(--text-muted)',
+      detail: `Race eve (27 Jun): +2000–3000mg extra sodium\nSalt tabs, electrolyte drink, salted foods\nTargets pre-loading of plasma volume for stage racing`,
+      badge: sodiumActive ? 'DO TODAY' : null,
+    },
+  ];
+
+  const carbChartData = [
+    { day: 'Jun 22', carbs: Math.round(7.5 * ATHLETE.lbm), code: 1 },
+    { day: 'Jun 23', carbs: Math.round(7.5 * ATHLETE.lbm), code: 1 },
+    { day: 'Jun 24', carbs: Math.round(8 * ATHLETE.lbm),   code: 2 },
+    { day: 'Jun 25', carbs: raceCarbs, code: 3 },
+    { day: 'Jun 26', carbs: raceCarbs, code: 3 },
+    { day: 'Jun 27', carbs: baseCarbs, code: 2 },
+    { day: 'Jun 28', carbs: Math.round(10 * ATHLETE.lbm), code: 3 },
+    { day: 'Jun 29', carbs: Math.round(10 * ATHLETE.lbm), code: 3 },
+    { day: 'Jun 30', carbs: Math.round(9 * ATHLETE.lbm),  code: 3 },
+  ];
+
+  return (
+    <div style={{ padding: '0 0 90px' }}>
+      {/* Header */}
+      <div style={{
+        background: isRaceWeek
+          ? 'linear-gradient(135deg, #1A0A0010 0%, var(--danger-dim) 100%)'
+          : 'var(--surface)',
+        borderBottom: '1px solid var(--border)', padding: '16px'
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+          <div>
+            <div style={{ fontSize: 20, fontWeight: 800 }}>Race Week Mode</div>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
+              {daysToRace > 0 ? `${daysToRace} days to race start` : isRaceDay ? '🏁 RACE UNDERWAY' : 'Race complete'}
+            </div>
+          </div>
+          <Toggle value={raceMode} onChange={setRaceMode} />
+        </div>
+
+        {/* Countdown */}
+        <div style={{ display: 'flex', gap: 8 }}>
+          {RACE_DAYS.map((r, i) => {
+            const rd = new Date(r.date);
+            const diff = Math.ceil((rd - today) / 86400000);
+            const isPast = diff < 0;
+            const isToday2 = diff === 0;
+            return (
+              <div key={i} style={{
+                flex: 1, background: isToday2 ? 'var(--danger)' : isPast ? 'var(--surface3)' : 'var(--surface2)',
+                border: `1px solid ${isToday2 ? 'var(--danger)' : 'var(--border)'}`,
+                borderRadius: 12, padding: '10px 8px', textAlign: 'center'
+              }}>
+                <div style={{ fontSize: 10, color: isToday2 ? '#fff' : 'var(--text-muted)', fontWeight: 700 }}>
+                  {r.label}
+                </div>
+                <div style={{ fontSize: 18, fontWeight: 900, color: isToday2 ? '#fff' : isPast ? 'var(--text-muted)' : 'var(--text)' }}>
+                  {isPast ? '✓' : isToday2 ? '🏁' : `D-${diff}`}
+                </div>
+                <div style={{ fontSize: 9, color: isToday2 ? '#ffcccc' : 'var(--text-muted)', marginTop: 2 }}>{r.type}</div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div style={{ padding: 16 }}>
+
+        {/* Carb loading chart */}
+        <Card style={{ marginBottom: 14 }}>
+          <SectionTitle sub="Race week carbohydrate periodisation">Carb Periodisation</SectionTitle>
+          <ResponsiveContainer width="100%" height={140}>
+            <BarChart data={carbChartData} barSize={22} margin={{ top: 5, right: 0, left: -20, bottom: 0 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="var(--surface3)" vertical={false} />
+              <XAxis dataKey="day" tick={{ fill: 'var(--text-muted)', fontSize: 9 }} axisLine={false} tickLine={false} />
+              <YAxis tick={{ fill: 'var(--text-muted)', fontSize: 10 }} axisLine={false} tickLine={false} />
+              <Tooltip content={<ChartTooltip unit="g" />} />
+              <ReferenceLine y={baseCarbs} stroke="var(--accent)" strokeDasharray="4 4" label={{ value: 'Base', fill: 'var(--accent)', fontSize: 10 }} />
+              <Bar dataKey="carbs" radius={[5,5,0,0]} name="Carbs (g)">
+                {carbChartData.map((d, i) => (
+                  <Cell key={i} fill={CARB_CODE_INFO[d.code].color} fillOpacity={0.85} />
+                ))}
+              </Bar>
+            </BarChart>
+          </ResponsiveContainer>
+        </Card>
+
+        {/* Protocol cards */}
+        {protocols.map((p, i) => (
+          <Card key={i} style={{
+            marginBottom: 12,
+            border: `1px solid ${p.color}44`,
+            background: `linear-gradient(135deg, var(--surface) 0%, ${p.color}09 100%)`
+          }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 8 }}>
+              <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                <span style={{ fontSize: 22 }}>{p.icon}</span>
+                <div style={{ fontSize: 15, fontWeight: 700 }}>{p.title}</div>
+              </div>
+              {p.badge && <Badge color={p.color}>{p.badge}</Badge>}
+            </div>
+            <div style={{ fontSize: 13, color: 'var(--text-muted)', lineHeight: 1.7, whiteSpace: 'pre-line' }}>
+              {p.detail}
+            </div>
+          </Card>
+        ))}
+
+        {/* Race day schedule */}
+        <Card>
+          <SectionTitle sub="Nutrition timeline">Race Day Protocol</SectionTitle>
+          {[
+            { time: 'T-3h', label: 'Pre-race meal', detail: '150g oats + banana + honey. 3g/kg carbs.', color: '#FFB800' },
+            { time: 'T-1h', label: 'Top-up snack', detail: 'Rice cake or gel + 500ml electrolyte drink', color: '#FFB800' },
+            { time: 'T-30m', label: 'Caffeine dose', detail: `${Math.round(3 * ATHLETE.weight)}–${Math.round(5 * ATHLETE.weight)}mg caffeine (post-reset)`, color: 'var(--purple)' },
+            { time: 'T-15m', label: 'Mouth rinse', detail: 'Carb mouth rinse for CNS priming', color: 'var(--accent)' },
+            { time: 'On bike', label: 'Race fuelling', detail: '90g carbs/hr (2:1 glucose:fructose) from KM 0', color: 'var(--danger)' },
+            { time: 'Post', label: 'Recovery window', detail: '1.2g/kg carbs + 0.4g/kg protein within 30min', color: 'var(--accent)' },
+          ].map((item, i) => (
+            <div key={i} style={{ display: 'flex', gap: 12, marginBottom: 12, alignItems: 'flex-start' }}>
+              <div style={{
+                background: item.color + '22', color: item.color,
+                borderRadius: 8, padding: '4px 8px', fontSize: 11,
+                fontWeight: 800, minWidth: 50, textAlign: 'center', flexShrink: 0
+              }}>{item.time}</div>
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 700 }}>{item.label}</div>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 1 }}>{item.detail}</div>
+              </div>
+            </div>
+          ))}
+        </Card>
+
+      </div>
+    </div>
+  );
+}
+
+
+
+// ─── TAB: BODY COMPOSITION ───────────────────────────────────────────────────
+
+function BodyTab({ weightLog, setWeightLog }) {
+  const [inputWeight, setInputWeight] = useState('');
+  const today = new Date().toISOString().slice(0, 10);
+
+  function logWeight() {
+    const w = parseFloat(inputWeight);
+    if (!w || w < 40 || w > 130) return;
+    setWeightLog(prev => {
+      const filtered = prev.filter(e => e.date !== today);
+      return [...filtered, { date: today, weight: w }].sort((a,b) => a.date.localeCompare(b.date));
+    });
+    setInputWeight('');
+  }
+
+  // Build 30-day chart data with synthetic history if log is sparse
+  const chartData = useMemo(() => {
+    const days = Array.from({ length: 30 }, (_, i) => {
+      const d = new Date(); d.setDate(d.getDate() - (29 - i));
+      const ds = d.toISOString().slice(0,10);
+      const entry = weightLog.find(e => e.date === ds);
+      // Synthetic baseline if no entry
+      const synth = 73 + Math.sin(i * 0.4) * 0.4 + (i > 20 ? -0.3 : 0);
+      const w = entry ? entry.weight : null;
+      return {
+        date: d.toLocaleDateString('en-GB', { month: 'short', day: 'numeric' }),
+        weight: w,
+        synthetic: Math.round(synth * 10) / 10,
+        lbm: w ? Math.round(w * (1 - ATHLETE.bodyFat) * 10) / 10 : null,
+        fat: w ? Math.round(w * ATHLETE.bodyFat * 10) / 10 : null,
+      };
+    });
+    return days;
+  }, [weightLog]);
+
+  // Calculate trend
+  const recentLogs = weightLog.slice(-14);
+  const currentWeight = recentLogs.length > 0 ? recentLogs[recentLogs.length - 1].weight : ATHLETE.weight;
+  const sevenDayAgo = recentLogs.length >= 7 ? recentLogs[recentLogs.length - 7].weight : currentWeight;
+  const weeklyChange = Math.round((currentWeight - sevenDayAgo) * 100) / 100;
+  const lbm = Math.round(currentWeight * (1 - ATHLETE.bodyFat) * 10) / 10;
+  const fatMass = Math.round(currentWeight * ATHLETE.bodyFat * 10) / 10;
+
+  const eaRisk = weeklyChange < -0.5;
+  const eaWarning = weeklyChange < -0.3 && weeklyChange >= -0.5;
+
+  const todayLogged = weightLog.some(e => e.date === today);
+
+  return (
+    <div style={{ padding: '0 0 90px' }}>
+      <div style={{ background: 'var(--surface)', borderBottom: '1px solid var(--border)', padding: 16 }}>
+        <div style={{ fontSize: 20, fontWeight: 800, marginBottom: 14 }}>Body Composition</div>
+
+        {/* Current stats */}
+        <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
+          <Pill label="Body Weight" value={currentWeight} unit="kg" color="var(--accent)" />
+          <Pill label="LBM" value={lbm} unit="kg" color="#FFB800" />
+          <Pill label="Fat Mass" value={fatMass} unit="kg" color="var(--blue)" />
+        </div>
+
+        {/* Log weight input */}
+        <div style={{ display: 'flex', gap: 8 }}>
+          <Input value={inputWeight} onChange={e => setInputWeight(e.target.value)}
+            placeholder={todayLogged ? 'Update today\'s weight (kg)' : 'Log today\'s weight (kg)'}
+            type="number" style={{ flex: 1 }} />
+          <Btn onClick={logWeight} style={{ whiteSpace: 'nowrap' }}>Log {todayLogged ? '(Update)' : ''}</Btn>
+        </div>
+        {todayLogged && (
+          <div style={{ fontSize: 11, color: 'var(--accent)', marginTop: 6 }}>
+            ✓ Weight logged for today
+          </div>
+        )}
+      </div>
+
+      <div style={{ padding: 16 }}>
+
+        {/* EA risk warnings */}
+        {eaRisk && (
+          <div style={{
+            background: 'var(--danger-dim)', border: '1px solid var(--danger)66',
+            borderRadius: 12, padding: '12px 16px', marginBottom: 14
+          }}>
+            <div style={{ fontSize: 15, fontWeight: 800, color: 'var(--danger)', marginBottom: 4 }}>
+              ⚠ RED-S Risk Detected
+            </div>
+            <div style={{ fontSize: 13, color: 'var(--danger)', lineHeight: 1.6 }}>
+              Weight loss of {Math.abs(weeklyChange)}kg this week exceeds the safe threshold of 0.5kg/week.
+              Increase energy intake to protect hormonal function and training adaptation.
+            </div>
+          </div>
+        )}
+        {eaWarning && !eaRisk && (
+          <div style={{
+            background: 'var(--warning-dim)', border: '1px solid var(--warning)66',
+            borderRadius: 12, padding: '12px 16px', marginBottom: 14
+          }}>
+            <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--warning)', marginBottom: 4 }}>
+              ⚡ Weight Dropping Quickly
+            </div>
+            <div style={{ fontSize: 13, color: 'var(--warning)' }}>
+              {Math.abs(weeklyChange)}kg lost this week. Monitor closely — approaching RED-S threshold.
+            </div>
+          </div>
+        )}
+
+        {/* Weight trend chart */}
+        <Card style={{ marginBottom: 14 }}>
+          <SectionTitle sub="30-day body weight trend">Weight Trend</SectionTitle>
+          <ResponsiveContainer width="100%" height={160}>
+            <AreaChart data={chartData} margin={{ top: 5, right: 0, left: -25, bottom: 0 }}>
+              <defs>
+                <linearGradient id="wGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="var(--accent)" stopOpacity={0.3} />
+                  <stop offset="95%" stopColor="var(--accent)" stopOpacity={0} />
+                </linearGradient>
+              </defs>
+              <CartesianGrid strokeDasharray="3 3" stroke="var(--surface3)" vertical={false} />
+              <XAxis dataKey="date" tick={{ fill: 'var(--text-muted)', fontSize: 9 }}
+                axisLine={false} tickLine={false} interval={6} />
+              <YAxis domain={['auto', 'auto']} tick={{ fill: 'var(--text-muted)', fontSize: 10 }}
+                axisLine={false} tickLine={false} />
+              <Tooltip content={<ChartTooltip unit="kg" />} />
+              <Area type="monotone" dataKey="synthetic" stroke="var(--surface3)"
+                strokeWidth={1} fill="none" strokeDasharray="3 3" name="Baseline" dot={false} />
+              <Area type="monotone" dataKey="weight" stroke="var(--accent)"
+                strokeWidth={2.5} fill="url(#wGrad)" name="Weight (kg)"
+                dot={{ fill: 'var(--accent)', r: 3 }} connectNulls={false} />
+            </AreaChart>
+          </ResponsiveContainer>
+          <div style={{ display: 'flex', gap: 8, marginTop: 6, fontSize: 11 }}>
+            <span style={{ color: 'var(--accent)' }}>— Logged weight</span>
+            <span style={{ color: 'var(--surface3)' }}>- - Synthetic baseline</span>
+          </div>
+        </Card>
+
+        {/* LBM & fat trend */}
+        <Card style={{ marginBottom: 14 }}>
+          <SectionTitle sub="Estimated from body fat %">Composition Estimate</SectionTitle>
+          <ResponsiveContainer width="100%" height={130}>
+            <AreaChart data={chartData.filter(d => d.weight)} margin={{ top: 5, right: 0, left: -25, bottom: 0 }}>
+              <defs>
+                <linearGradient id="lbmGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#FFB800" stopOpacity={0.3} />
+                  <stop offset="95%" stopColor="#FFB800" stopOpacity={0} />
+                </linearGradient>
+                <linearGradient id="fatGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="var(--blue)" stopOpacity={0.25} />
+                  <stop offset="95%" stopColor="var(--blue)" stopOpacity={0} />
+                </linearGradient>
+              </defs>
+              <CartesianGrid strokeDasharray="3 3" stroke="var(--surface3)" vertical={false} />
+              <XAxis dataKey="date" tick={{ fill: 'var(--text-muted)', fontSize: 9 }} axisLine={false} tickLine={false} />
+              <YAxis tick={{ fill: 'var(--text-muted)', fontSize: 10 }} axisLine={false} tickLine={false} />
+              <Tooltip content={<ChartTooltip unit="kg" />} />
+              <Area type="monotone" dataKey="lbm" stroke="#FFB800" strokeWidth={2}
+                fill="url(#lbmGrad)" name="LBM (kg)" dot={false} connectNulls />
+              <Area type="monotone" dataKey="fat" stroke="var(--blue)" strokeWidth={2}
+                fill="url(#fatGrad)" name="Fat Mass (kg)" dot={false} connectNulls />
+            </AreaChart>
+          </ResponsiveContainer>
+        </Card>
+
+        {/* Stats summary */}
+        <Card>
+          <SectionTitle>Composition Summary</SectionTitle>
+          {[
+            { label: 'Current Weight', val: `${currentWeight} kg`, note: '' },
+            { label: 'Lean Body Mass', val: `${lbm} kg`, note: `(${Math.round((1 - ATHLETE.bodyFat) * 100)}% of body weight)` },
+            { label: 'Fat Mass', val: `${fatMass} kg`, note: `(${Math.round(ATHLETE.bodyFat * 100)}% body fat)` },
+            { label: '7-Day Change', val: `${weeklyChange > 0 ? '+' : ''}${weeklyChange} kg`, note: weeklyChange < -0.5 ? '⚠ Exceeds safe rate' : 'Within safe range', noteColor: weeklyChange < -0.5 ? 'var(--danger)' : 'var(--accent)' },
+            { label: 'EA LBM Basis', val: `${lbm} kg`, note: 'Used for all EA calculations' },
+          ].map((row, i) => (
+            <div key={i} style={{
+              display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+              padding: '9px 0', borderBottom: i < 4 ? '1px solid var(--border)' : 'none'
+            }}>
+              <span style={{ fontSize: 13, color: 'var(--text-muted)' }}>{row.label}</span>
+              <div style={{ textAlign: 'right' }}>
+                <span style={{ fontSize: 14, fontWeight: 700 }}>{row.val}</span>
+                {row.note && <div style={{ fontSize: 11, color: row.noteColor || 'var(--text-muted)' }}>{row.note}</div>}
+              </div>
+            </div>
+          ))}
+        </Card>
+
+      </div>
+    </div>
+  );
+}
+
+
+
+// ─── TAB: INTERVALS.ICU SYNC ─────────────────────────────────────────────────
+
+function SyncTab() {
+  const [apiKey, setApiKey] = useLocalState('icu_api_key', '');
+  const [athleteId, setAthleteId] = useLocalState('icu_athlete_id', 'i00000');
+  const [syncing, setSyncing] = useState(false);
+  const [synced, setSynced] = useState(false);
+  const [error, setError] = useState(null);
+  const [wellness, setWellness] = useLocalState('icu_wellness', null);
+  const [fitness, setFitness] = useLocalState('icu_fitness', null);
+
+  async function doSync() {
+    if (!apiKey || !athleteId) { setError('Enter API key and Athlete ID first'); return; }
+    setSyncing(true); setError(null);
+    try {
+      const headers = { 'Authorization': 'Basic ' + btoa('API_KEY:' + apiKey), 'Content-Type': 'application/json' };
+      const today = new Date().toISOString().slice(0, 10);
+      const from = new Date(); from.setDate(from.getDate() - 30);
+      const fromStr = from.toISOString().slice(0, 10);
+
+      // Wellness endpoint
+      const wRes = await fetch(
+        `https://intervals.icu/api/v1/athlete/${athleteId}/wellness?oldest=${fromStr}&newest=${today}`,
+        { headers }
+      );
+      if (!wRes.ok) throw new Error(`Wellness fetch failed: ${wRes.status}`);
+      const wData = await wRes.json();
+      setWellness(wData);
+
+      // Activities for ATL/CTL/TSB
+      const aRes = await fetch(
+        `https://intervals.icu/api/v1/athlete/${athleteId}/activities?oldest=${fromStr}&newest=${today}`,
+        { headers }
+      );
+      if (!aRes.ok) throw new Error(`Activities fetch failed: ${aRes.status}`);
+      const aData = await aRes.json();
+      setFitness(aData);
+
+      setSynced(true);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  // Demo data for display (used when not yet synced or API unavailable)
+  const demoWellness = [
+    { date: 'Jun 18', hrv: 78, restingHR: 42, sleepScore: 85, fatigue: 3 },
+    { date: 'Jun 19', hrv: 72, restingHR: 44, sleepScore: 78, fatigue: 4 },
+    { date: 'Jun 20', hrv: 65, restingHR: 46, sleepScore: 72, fatigue: 6 },
+    { date: 'Jun 21', hrv: 68, restingHR: 45, sleepScore: 80, fatigue: 5 },
+    { date: 'Jun 22', hrv: 74, restingHR: 43, sleepScore: 84, fatigue: 4 },
+    { date: 'Jun 23', hrv: 76, restingHR: 42, sleepScore: 88, fatigue: 3 },
+    { date: 'Jun 24', hrv: 71, restingHR: 44, sleepScore: 82, fatigue: 4 },
+  ];
+
+  // ATL/CTL/TSB demo for 30 days
+  const fitnessData = Array.from({ length: 30 }, (_, i) => {
+    const ctl = 95 + Math.sin(i * 0.15) * 8 + i * 0.2;
+    const atl = ctl + Math.sin(i * 0.4) * 15 + (i > 22 ? -5 : 5);
+    const tsb = ctl - atl;
+    const d = new Date(); d.setDate(d.getDate() - (29 - i));
+    return {
+      date: d.toLocaleDateString('en-GB', { month: 'short', day: 'numeric' }),
+      CTL: Math.round(ctl),
+      ATL: Math.round(atl),
+      TSB: Math.round(tsb),
+    };
+  });
+
+  const latestFitness = fitnessData[fitnessData.length - 1];
+  const tsb = latestFitness.TSB;
+  const ctl = latestFitness.CTL;
+  const atl = latestFitness.ATL;
+
+  // EA adjustment based on TSB
+  const tsbAdjust = tsb < -20 ? '+5 kcal/kg' : tsb < -10 ? '+3 kcal/kg' : 'No adjustment';
+  const tsbColor = tsb < -20 ? 'var(--danger)' : tsb < -10 ? 'var(--warning)' : tsb > 5 ? 'var(--accent)' : 'var(--text-muted)';
+  const tsbLabel = tsb < -20 ? 'Very Fatigued' : tsb < -10 ? 'Fatigued' : tsb < 5 ? 'Neutral' : tsb < 20 ? 'Fresh' : 'Very Fresh';
+
+  const latestW = demoWellness[demoWellness.length - 1];
+  const hrvColor = latestW.hrv >= 75 ? 'var(--accent)' : latestW.hrv >= 65 ? 'var(--warning)' : 'var(--danger)';
+
+  return (
+    <div style={{ padding: '0 0 90px' }}>
+      <div style={{ background: 'var(--surface)', borderBottom: '1px solid var(--border)', padding: 16 }}>
+        <div style={{ fontSize: 20, fontWeight: 800, marginBottom: 4 }}>Intervals.icu Sync</div>
+        <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 14 }}>
+          Connect your Intervals.icu account to pull HRV, TSB, and auto-adjust fuel targets
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
+          <Input value={athleteId} onChange={e => setAthleteId(e.target.value)} placeholder="Athlete ID (e.g. i12345)" />
+          <Input value={apiKey} onChange={e => setApiKey(e.target.value)} placeholder="API Key (Settings → API)" type="password" />
+        </div>
+
+        <Btn onClick={doSync} disabled={syncing} style={{ width: '100%' }}>
+          {syncing ? '⟳ Syncing...' : synced ? '✓ Synced — Refresh' : '⇅ Connect & Sync'}
+        </Btn>
+        {error && (
+          <div style={{ fontSize: 12, color: 'var(--danger)', marginTop: 8, background: 'var(--danger-dim)', borderRadius: 8, padding: '8px 12px' }}>
+            {error}
+          </div>
+        )}
+        {!synced && (
+          <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 8, textAlign: 'center' }}>
+            Showing demo data — connect to see live values
+          </div>
+        )}
+      </div>
+
+      <div style={{ padding: 16 }}>
+
+        {/* ATL/CTL/TSB summary pills */}
+        <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
+          <Pill label="CTL (Fitness)" value={ctl} color="var(--accent)" />
+          <Pill label="ATL (Fatigue)" value={atl} color="var(--warning)" />
+          <Pill label="TSB (Form)" value={tsb > 0 ? `+${tsb}` : tsb} color={tsbColor} />
+        </div>
+
+        {/* TSB form status */}
+        <Card style={{ marginBottom: 14, border: `1px solid ${tsbColor}44` }}>
+          <div style={{ display: 'flex', justify: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <div>
+              <div style={{ fontSize: 15, fontWeight: 700 }}>Form Status: <span style={{ color: tsbColor }}>{tsbLabel}</span></div>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>TSB = CTL − ATL = {tsb}</div>
+            </div>
+            <Badge color={tsbColor}>{tsb > 0 ? `+${tsb}` : tsb}</Badge>
+          </div>
+          <div style={{ background: 'var(--surface2)', borderRadius: 10, padding: '10px 14px' }}>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 2 }}>EA Auto-Adjustment</div>
+            <div style={{ fontSize: 16, fontWeight: 800, color: tsbColor }}>{tsbAdjust}</div>
+            <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+              {tsb < -20 ? 'Heavy fatigue detected — increase EA target to 50 kcal/kg LBM to support recovery' :
+               tsb < -10 ? 'Elevated fatigue — consider adding 3 kcal/kg above standard EA target' :
+               'Training load balanced — standard EA target (45 kcal/kg LBM) applies'}
+            </div>
+          </div>
+        </Card>
+
+        {/* CTL/ATL/TSB chart */}
+        <Card style={{ marginBottom: 14 }}>
+          <SectionTitle sub="30-day performance management chart">Training Load (PMC)</SectionTitle>
+          <ResponsiveContainer width="100%" height={160}>
+            <LineChart data={fitnessData} margin={{ top: 5, right: 0, left: -25, bottom: 0 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="var(--surface3)" vertical={false} />
+              <XAxis dataKey="date" tick={{ fill: 'var(--text-muted)', fontSize: 9 }}
+                axisLine={false} tickLine={false} interval={7} />
+              <YAxis tick={{ fill: 'var(--text-muted)', fontSize: 10 }} axisLine={false} tickLine={false} />
+              <Tooltip content={<ChartTooltip />} />
+              <ReferenceLine y={0} stroke="var(--surface3)" strokeWidth={1} />
+              <Line type="monotone" dataKey="CTL" stroke="var(--accent)" strokeWidth={2} dot={false} name="CTL" />
+              <Line type="monotone" dataKey="ATL" stroke="var(--warning)" strokeWidth={2} dot={false} name="ATL" />
+              <Line type="monotone" dataKey="TSB" stroke={tsbColor} strokeWidth={2} dot={false} name="TSB" strokeDasharray="5 3" />
+            </LineChart>
+          </ResponsiveContainer>
+          <div style={{ display: 'flex', gap: 14, marginTop: 6, fontSize: 11 }}>
+            <span style={{ color: 'var(--accent)' }}>— CTL (Fitness)</span>
+            <span style={{ color: 'var(--warning)' }}>— ATL (Fatigue)</span>
+            <span style={{ color: tsbColor }}>- - TSB (Form)</span>
+          </div>
+        </Card>
+
+        {/* HRV & wellness */}
+        <Card style={{ marginBottom: 14 }}>
+          <SectionTitle sub="7-day HRV & sleep trend">Wellness Metrics</SectionTitle>
+          <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
+            <Pill label="HRV" value={latestW.hrv} unit="ms" color={hrvColor} />
+            <Pill label="Resting HR" value={latestW.restingHR} unit="bpm" color="var(--blue)" />
+            <Pill label="Sleep" value={latestW.sleepScore} unit="/100" color="var(--purple)" />
+          </div>
+          <ResponsiveContainer width="100%" height={120}>
+            <LineChart data={demoWellness} margin={{ top: 5, right: 0, left: -25, bottom: 0 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="var(--surface3)" vertical={false} />
+              <XAxis dataKey="date" tick={{ fill: 'var(--text-muted)', fontSize: 9 }} axisLine={false} tickLine={false} />
+              <YAxis tick={{ fill: 'var(--text-muted)', fontSize: 10 }} axisLine={false} tickLine={false} domain={[50, 100]} />
+              <Tooltip content={<ChartTooltip />} />
+              <ReferenceLine y={75} stroke="var(--accent)" strokeDasharray="4 4" strokeOpacity={0.4} />
+              <Line type="monotone" dataKey="hrv" stroke={hrvColor} strokeWidth={2.5} dot={{ fill: hrvColor, r: 3 }} name="HRV" />
+              <Line type="monotone" dataKey="sleepScore" stroke="var(--purple)" strokeWidth={1.5} dot={false} name="Sleep" strokeDasharray="3 3" />
+            </LineChart>
+          </ResponsiveContainer>
+        </Card>
+
+        {/* Fuel adjustment recommendations */}
+        <Card>
+          <SectionTitle>Smart Fuel Adjustments</SectionTitle>
+          {[
+            {
+              cond: tsb < -15,
+              icon: '⬆', color: 'var(--danger)',
+              label: 'Increase EA Target',
+              detail: `TSB ${tsb} — very fatigued. Raise EA to ${tsb < -20 ? 50 : 48} kcal/kg LBM`
+            },
+            {
+              cond: latestW.hrv < 65,
+              icon: '💤', color: 'var(--warning)',
+              label: 'HRV Suppressed',
+              detail: `HRV ${latestW.hrv}ms — prioritise sleep & recovery nutrition tonight`
+            },
+            {
+              cond: latestW.sleepScore < 75,
+              icon: '🌙', color: 'var(--blue)',
+              label: 'Sleep Quality Low',
+              detail: `${latestW.sleepScore}/100 — casein protein pre-bed, reduce evening caffeine`
+            },
+            {
+              cond: true,
+              icon: '📊', color: 'var(--accent)',
+              label: 'Race Taper Week',
+              detail: `CTL ${ctl} — good fitness base. Target TSB +10 to +25 for race day`
+            },
+          ].filter(a => a.cond).map((a, i) => (
+            <div key={i} style={{
+              display: 'flex', gap: 12, padding: '10px 0',
+              borderBottom: '1px solid var(--border)', alignItems: 'flex-start'
+            }}>
+              <div style={{
+                width: 32, height: 32, borderRadius: 8,
+                background: a.color + '22', color: a.color,
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                fontSize: 16, flexShrink: 0
+              }}>{a.icon}</div>
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 700, color: a.color }}>{a.label}</div>
+                <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>{a.detail}</div>
+              </div>
+            </div>
+          ))}
+        </Card>
+
+      </div>
+    </div>
+  );
+}
+
+
+
+// ─── MAIN APP ─────────────────────────────────────────────────────────────────
+
+function App() {
+  const [tab, setTab] = useState('today');
+  const [logs, setLogs] = useLocalState('food_logs', []);
+  const [weightLog, setWeightLog] = useLocalState('weight_log', []);
+  const [raceMode, setRaceMode] = useLocalState('race_mode', false);
+
+  // Detect if race is within 7 days and auto-suggest race mode
+  const raceStart = new Date('2026-06-28');
+  const daysToRace = Math.ceil((raceStart - new Date()) / 86400000);
+  const shouldActivateRace = daysToRace <= 7 && daysToRace >= -2;
+
+  const TABS = [
+    { id: 'today', label: 'Today',  icon: '⚡' },
+    { id: 'log',   label: 'Log',    icon: '🍽' },
+    { id: 'race',  label: 'Race',   icon: '🏁' },
+    { id: 'body',  label: 'Body',   icon: '📊' },
+    { id: 'sync',  label: 'Sync',   icon: '⇅' },
+  ];
+
+  // Page transition
+  const [prevTab, setPrevTab] = useState(tab);
+  const [transitioning, setTransitioning] = useState(false);
+
+  function switchTab(id) {
+    if (id === tab) return;
+    setTransitioning(true);
+    setTimeout(() => {
+      setTab(id);
+      setTransitioning(false);
+      setPrevTab(id);
+    }, 120);
+  }
+
+  const today = new Date().toISOString().slice(0, 10);
+  const todaySession = DEMO_SESSIONS.find(s => s.date === today) || DEMO_SESSIONS[0];
+  const todayTss = todaySession.tss;
+  const code = carbCode(todayTss);
+  const codeInfo = CARB_CODE_INFO[code];
+
+  const todayLogs = logs.filter(l => l.date === today);
+  const eee = calcEEE(todayTss, ATHLETE.ftp);
+  const kcalTarget = Math.round(45 * ATHLETE.lbm + eee);
+  const kcalLogged = todayLogs.reduce((a, l) => a + l.cal, 0);
+  const logPct = Math.min(100, Math.round(kcalLogged / kcalTarget * 100));
+
+  return (
+    <div style={{
+      maxWidth: 430, margin: '0 auto', height: '100dvh',
+      display: 'flex', flexDirection: 'column', position: 'relative',
+      background: 'var(--bg)', overflow: 'hidden'
+    }}>
+      {/* Status bar area */}
+      <div style={{
+        background: 'var(--surface)',
+        borderBottom: '1px solid var(--border)',
+        padding: '10px 16px 8px',
+        display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+        flexShrink: 0
+      }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{
+            width: 28, height: 28, borderRadius: 8,
+            background: 'var(--accent)', display: 'flex',
+            alignItems: 'center', justifyContent: 'center',
+            fontSize: 14, fontWeight: 900, color: '#060B14'
+          }}>F</div>
+          <div>
+            <div style={{ fontSize: 14, fontWeight: 800, letterSpacing: '-0.02em' }}>FuelOS</div>
+            <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+              {ATHLETE.name} · {ATHLETE.weight}kg · FTP {ATHLETE.ftp}W
+            </div>
+          </div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {raceMode && (
+            <div style={{
+              background: 'var(--danger)', color: '#fff',
+              borderRadius: 20, padding: '2px 10px',
+              fontSize: 10, fontWeight: 800, letterSpacing: '0.08em'
+            }}>🏁 RACE MODE</div>
+          )}
+          {shouldActivateRace && !raceMode && (
+            <button onClick={() => setRaceMode(true)} style={{
+              background: 'var(--danger-dim)', color: 'var(--danger)',
+              border: '1px solid var(--danger)44', borderRadius: 20,
+              padding: '3px 10px', fontSize: 10, fontWeight: 700, cursor: 'pointer'
+            }}>Activate Race Mode ▶</button>
+          )}
+          <div style={{
+            background: codeInfo.color + '22', border: `1px solid ${codeInfo.color}66`,
+            borderRadius: 8, padding: '3px 8px', textAlign: 'center'
+          }}>
+            <div style={{ fontSize: 9, color: codeInfo.color, fontWeight: 700 }}>CODE</div>
+            <div style={{ fontSize: 14, fontWeight: 900, color: codeInfo.color, lineHeight: 1 }}>{code}</div>
+          </div>
+        </div>
+      </div>
+
+      {/* Scrollable content */}
+      <div style={{
+        flex: 1, overflowY: 'auto', overflowX: 'hidden',
+        opacity: transitioning ? 0 : 1,
+        transform: transitioning ? 'translateY(6px)' : 'translateY(0)',
+        transition: 'opacity 0.12s ease, transform 0.12s ease'
+      }}>
+        {tab === 'today' && <TodayTab logs={logs} raceMode={raceMode} />}
+        {tab === 'log'   && <LogTab   logs={logs} setLogs={setLogs} />}
+        {tab === 'race'  && <RaceTab  raceMode={raceMode} setRaceMode={setRaceMode} />}
+        {tab === 'body'  && <BodyTab  weightLog={weightLog} setWeightLog={setWeightLog} />}
+        {tab === 'sync'  && <SyncTab />}
+      </div>
+
+      {/* Bottom tab bar */}
+      <div style={{
+        flexShrink: 0,
+        background: 'var(--surface)',
+        borderTop: '1px solid var(--border)',
+        display: 'flex',
+        paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+      }}>
+        {TABS.map(t => {
+          const active = tab === t.id;
+          // Show badge on log tab if today has no food logged
+          const showBadge = t.id === 'log' && todayLogs.length === 0;
+          const showRaceBadge = t.id === 'race' && shouldActivateRace;
+          return (
+            <button key={t.id} onClick={() => switchTab(t.id)} style={{
+              flex: 1, background: 'none', border: 'none',
+              padding: '10px 0 8px', cursor: 'pointer',
+              display: 'flex', flexDirection: 'column',
+              alignItems: 'center', gap: 3,
+              position: 'relative'
+            }}>
+              {/* Active indicator */}
+              {active && (
+                <div style={{
+                  position: 'absolute', top: 0, left: '25%', right: '25%',
+                  height: 2, background: 'var(--accent)', borderRadius: '0 0 2px 2px'
+                }} />
+              )}
+              {/* Badge dot */}
+              {(showBadge || showRaceBadge) && (
+                <div style={{
+                  position: 'absolute', top: 6, right: '22%',
+                  width: 7, height: 7, borderRadius: '50%',
+                  background: showRaceBadge ? 'var(--danger)' : 'var(--warning)',
+                  border: '1.5px solid var(--surface)'
+                }} />
+              )}
+              <span style={{ fontSize: 20 }}>{t.icon}</span>
+              <span style={{
+                fontSize: 10, fontWeight: active ? 700 : 400,
+                color: active ? 'var(--accent)' : 'var(--text-muted)',
+                letterSpacing: '0.02em'
+              }}>{t.label}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
